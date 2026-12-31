@@ -39,7 +39,7 @@ from urllib.parse import urlparse
 import httpx
 import numpy as np
 
-from ultron import first_run, voice_id
+from ultron import assistant_identity, first_run, voice_id
 from ultron.core.paths import get_config_dir
 from ultron.server.browser_control import LINUX_BROWSERS
 
@@ -79,13 +79,40 @@ _HALLUCINATION = re.compile(
 _STOP = re.compile(
     r"^\W*(stop|wait|enough|quiet|shut up|cancel|ruko|bas|chup)\b\W*$", re.I
 )
-# ponytail: speech-to-text spellings of "Ultron"; add more here if it misses you.
-_ULTRON = r"(ultron|ultrons|iron ?tron|iron throne|ultran|ultrin|altron|alltron|all tron|ul tron|ultra on|ultraon|old ron|ultrón)"
-_WAKE_PREFIX = re.compile(r"^\W*(hey|hi|he|okay|ok)?\W*" + _ULTRON + r"\b\W*", re.I)
-_WAKE_ANY = re.compile(
-    r"\b" + _ULTRON + r"\b", re.I
-)  # detection: "Ultron" anywhere in the burst
-_STT_HINTS = "Ultron, bug bounty, recon, scope, findings, Telegram, Gmail, calendar, reminder, YouTube, Chrome."
+
+
+# ponytail: speech-to-text spellings live in assistant_identity; rebuilt at call
+# time so ULTRON_ASSISTANT_NAME from cloud-keys.env (loaded later) still applies.
+class _WakePrefix:
+    def sub(self, repl: str, text: str) -> str:
+        return assistant_identity.wake_prefix().sub(repl, text)
+
+    def match(self, text: str):
+        return assistant_identity.wake_prefix().match(text)
+
+
+class _WakeAny:
+    def search(self, text: str):
+        return assistant_identity.wake_any().search(text)
+
+
+_WAKE_PREFIX = _WakePrefix()
+_WAKE_ANY = _WakeAny()  # detection: wake word anywhere in the burst
+
+
+def _stt_hints() -> str:
+    name = assistant_identity.assistant_name()
+    extra = "Outlaw, " if name.casefold() == "outlaw" else ""
+    return (
+        f"{name}, {extra}Ultron, bug bounty, recon, scope, findings, "
+        "Telegram, Gmail, calendar, reminder, YouTube, Chrome."
+    )
+
+
+def _hud_titles() -> set[str]:
+    return {"Ultron", assistant_identity.assistant_name()}
+
+
 _VIRTUAL = re.compile(
     r"virtual|oculus|vad|stereo mix|sound mapper|hands-free|cable|voicemeeter", re.I
 )
@@ -159,9 +186,10 @@ def _is_ultron(port: int) -> bool:
 
 def _is_hud(port: int) -> bool:
     try:
-        return (
-            "<title>Ultron</title>"
+        return any(
+            f"<title>{title}</title>"
             in httpx.get(f"http://localhost:{port}/", timeout=2).text
+            for title in ("Ultron", assistant_identity.assistant_name())
         )
     except httpx.HTTPError:
         return False
@@ -629,6 +657,15 @@ def _persona(text: str) -> str:
 
 
 class Brain:
+    @classmethod
+    def _system(cls) -> str:
+        name = assistant_identity.assistant_name()
+        return (
+            f"You are {name}, the user's personal AI assistant, created by your creator. Address the user as 'sir'. "
+            "Your manner is calm, confident, precise and a little dramatic, but always loyal and helpful to the user. "
+            "You are speaking out loud: answer in one to three short sentences, no lists or markdown."
+        )
+
     SYSTEM = (
         "You are Ultron, the user's personal AI assistant, created by your creator. Address the user as 'sir'. "
         "Your manner is calm, confident, precise and a little dramatic, but always loyal and helpful to the user. "
@@ -643,8 +680,8 @@ class Brain:
     def system_prompt(cls) -> str:
         reply_language = os.environ.get("ULTRON_REPLY_LANGUAGE", "").strip()
         if not reply_language:
-            return cls.SYSTEM
-        return f"{cls.SYSTEM} Always reply in {reply_language}, whatever language the request is in."
+            return cls._system()
+        return f"{cls._system()} Always reply in {reply_language}, whatever language the request is in."
 
     def ask(self, text: str, on_text=None) -> str:
         self.history.append({"role": "user", "content": text})
@@ -653,7 +690,10 @@ class Brain:
             {"role": "user", "content": "Who are you, and are you made by NVIDIA?"},
             {
                 "role": "assistant",
-                "content": "I am Ultron, sir, an Artificial Intelligence created by your creator.",
+                "content": (
+                    f"I am {assistant_identity.assistant_name()}, sir, "
+                    "an Artificial Intelligence created by your creator."
+                ),
             },
             *self.history[-12:],
         ]
@@ -767,7 +807,7 @@ class Ears:
             audio,
             language="en",
             beam_size=1,
-            hotwords="Ultron",
+            hotwords=assistant_identity.assistant_name(),
             without_timestamps=True,
         )
         heard = " ".join(seg.text for seg in segs)
@@ -911,7 +951,7 @@ class Ears:
             language=_stt_language(),
             beam_size=5,
             vad_filter=True,
-            initial_prompt=_STT_HINTS,
+            initial_prompt=_stt_hints(),
             hotwords=os.environ.get("ULTRON_STT_HOTWORDS", "").strip() or None,
         )
         text = " ".join(seg.text for seg in segs).strip()
@@ -977,7 +1017,7 @@ def _hud_window() -> int:
         title, cls = ctypes.create_unicode_buffer(64), ctypes.create_unicode_buffer(64)
         user32.GetWindowTextW(hwnd, title, 64)
         user32.GetClassNameW(hwnd, cls, 64)
-        if title.value == "Ultron" and cls.value == "Chrome_WidgetWin_1":
+        if title.value in _hud_titles() and cls.value == "Chrome_WidgetWin_1":
             found.append(hwnd)
         return True
 
@@ -1434,7 +1474,8 @@ class UltronApp:
         second half is what tells a user with a dead key that the PC is answering."""
         if self.icon is None:
             return
-        tip = self.TIPS.get(self.state or "starting", "Ultron")
+        name = assistant_identity.assistant_name()
+        tip = self.TIPS.get(self.state or "starting", name).replace("Ultron", name)
         word = self.MODES.get(self.mode)
         self.icon.title = f"{tip} · {word}" if word else tip
 
@@ -1639,7 +1680,7 @@ class UltronApp:
         self.set_state("idle")
         threading.Thread(target=self._events, daemon=True, name="ultron-events").start()
         threading.Thread(target=self.ears.run, daemon=True, name="ultron-ears").start()
-        self.mouth.say("Ultron online.")
+        self.mouth.say(f"{assistant_identity.assistant_name()} online.")
 
     def run(self) -> None:
         import pystray
@@ -1650,7 +1691,7 @@ class UltronApp:
         self.icon = pystray.Icon(
             "ultron",
             self._image(self.COLORS["starting"]),
-            "Ultron: starting up",
+            f"{assistant_identity.assistant_name()}: starting up",
             self.menu(),
         )
         threading.Thread(target=self._boot, daemon=True, name="ultron-boot").start()

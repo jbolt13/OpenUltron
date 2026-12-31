@@ -32,7 +32,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 
-from ultron import languages
+from ultron import assistant_identity, languages
 from ultron.engine.openai_compat_engines import normalize_openai_base_url
 from ultron.first_run import (
     SETUP_HINT,
@@ -833,6 +833,28 @@ _STARTED = time.time()
 _OMNIROUTE_DOWN_UNTIL = 0.0
 
 
+def _ollama_num_ctx() -> int:
+    """Context tokens for a local Ollama brain.
+
+    Native /api/chat already sends ULTRON_NUM_CTX. The OpenAI-compatible /v1
+    path (ULTRON_PROVIDER=custom) cannot officially set num_ctx; Ollama honours
+    OLLAMA_CONTEXT_LENGTH on the server, and we still attach options.num_ctx
+    when the host looks like Ollama so a future /v1 that forwards it can use it.
+    """
+    for key in ("OLLAMA_CONTEXT_LENGTH", "ULTRON_NUM_CTX"):
+        raw = os.environ.get(key, "").strip()
+        if raw.isdigit() and int(raw) > 0:
+            return int(raw)
+    return 8192
+
+
+def _attach_ollama_ctx(url: str, body: dict[str, Any]) -> None:
+    # Only the local Ollama OpenAI-compat port. OmniRoute also binds localhost.
+    if ":11434" not in url:
+        return
+    body["options"] = {**(body.get("options") or {}), "num_ctx": _ollama_num_ctx()}
+
+
 def _local_payload(messages: list[dict[str, Any]], *, stream: bool) -> dict[str, Any]:
     return {
         "model": LOCAL_MODEL,
@@ -1031,6 +1053,7 @@ def _chat(
         body["reasoning_effort"] = "none"
     if tools:
         body["tools"] = _tools()
+    _attach_ollama_ctx(url, body)
     try:
         t = time.time()
         timeout = httpx.Timeout(60, connect=_connect_s(url))
@@ -1212,6 +1235,7 @@ def _chat_stream(  # -> Generator[str, None, dict]
         "stream": True,
         "tools": _tools(own_browser),
     }
+    _attach_ollama_ctx(url, body)
     if not _accepts_reasoning_effort(url, headers, model_id):
         # a provider directly: some reject reasoning_effort
         body.pop("reasoning_effort")
@@ -2013,6 +2037,10 @@ _INSTANT: list[tuple[re.Pattern[str], Any]] = [
 
 
 def _instant(conv: str, said: str) -> str | None:
+    said = assistant_identity.strip_wake(said.strip()) or said.strip()
+    name = assistant_identity.assistant_name()
+    if name.casefold() != "ultron":
+        said = re.sub(rf"\b{re.escape(name)}\b", "ultron", said, flags=re.I)
     text = _FILLER.sub("", said.strip())
     for pat, act in _INSTANT:
         m = pat.fullmatch(text)
@@ -2342,6 +2370,14 @@ def reply_events(conv: str, messages: list[dict[str, Any]]):
     ):
         yield from pilot_mode.run(conv, last)
         return
+
+    from ultron.server import outlaw_route
+
+    if outlaw_route.active():
+        tools = outlaw_route.probe_tool_names(last)
+        if outlaw_route.decide(last, tool_names=tools or None) == "webhook":
+            yield from outlaw_route.speak_answer(last)
+            return
 
     from ultron.server import assistant_tools
 
@@ -3243,6 +3279,7 @@ def dependency_health(request: Request) -> dict[str, Any]:
         "omniroute": {**omniroute, "text": _OMNIROUTE_TEXT[omniroute["status"]]},
         "ollama": {**ollama, "text": _OLLAMA_TEXT[ollama["status"]]},
         "mic": mic,
+        **assistant_identity.identity_payload(),
     }
 
 
