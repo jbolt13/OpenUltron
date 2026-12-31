@@ -2354,7 +2354,7 @@ def reply_events(conv: str, messages: list[dict[str, Any]]):
     )
     user_flagged = outlaw_route.flagged(latest_user)
     _TOOL_BLOCK[conv] = user_flagged or not str(last or "").strip()
-    messages = outlaw_route.for_local_model(messages)
+    messages = outlaw_route.for_local_model(messages, conv)
 
     if user_flagged:
         logger.info("Ignored a provenance-flagged user turn")

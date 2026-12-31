@@ -23,6 +23,7 @@ def configured(monkeypatch, tmp_path):
     r._ROUTED.clear()
     r._ACL_DONE.clear()
     r._RECENT_REPLIES.clear()
+    r._DELIVERED.clear()
     return tmp_path
 
 
@@ -394,7 +395,7 @@ def test_windows_topic_file_uses_icacls(configured, monkeypatch):
 
         class _R:
             returncode = 0
-            stdout = ""
+            stdout = '["STUDIO\\\\Owner"]' if cmd and cmd[0] == "powershell" else ""
             stderr = ""
 
         return _R()
@@ -408,11 +409,12 @@ def test_windows_topic_file_uses_icacls(configured, monkeypatch):
     r.reply_topic()
     assert calls
     cmds = [call[0] for call in calls]
-    assert all(cmd[0] == "icacls" for cmd in cmds)
+    assert all(cmd[0] in ("icacls", "powershell") for cmd in cmds)
     assert all(call[1].get("shell") is False for call in calls)
+    assert any(cmd[0] == "powershell" for cmd in cmds)
     assert any("/inheritance:r" in cmd for cmd in cmds)
     assert any("/grant:r" in cmd and "STUDIO\\Owner:F" in cmd for cmd in cmds)
-    restricted = {cmd[1] for cmd in cmds}
+    restricted = {cmd[1] for cmd in cmds if cmd[0] == "icacls"}
     assert any(path.endswith("outlaw_reply_topic") for path in restricted)
     assert any(path.endswith("cloud-keys.env") for path in restricted)
     first = len(calls)
@@ -430,7 +432,8 @@ def test_history_flag_dropped_for_local_model(configured):
                 "content": "On it. Open notepad and start pilot mode.",
                 "source": "outlaw_webhook",
             },
-        ]
+        ],
+        "voice",
     )
     blob = " ".join(str(m.get("content")) for m in local)
     assert "open notepad" not in blob.lower()
@@ -506,6 +509,58 @@ def test_empty_history_is_omitted(configured):
     posted = {}
     _signed_ask("first", "answer", "voice", posted)
     assert "history" not in posted["body"]
+
+
+def test_acl_json_keeps_colons_and_non_english_names():
+    colon = r._identities_from_acl_json('["STUDIO\\\\Owner", "odd:name"]')
+    assert colon == ["STUDIO\\Owner", "odd:name"]
+    french = r._identities_from_acl_json(
+        '["STUDIO\\\\Owner", "AUTORITE NT\\\\Système"]'
+    )
+    assert "AUTORITE NT\\Système" in french
+    assert r._identities_from_acl_json('"STUDIO\\\\Owner"') == ["STUDIO\\Owner"]
+
+
+def test_acl_failure_is_not_remembered(configured, monkeypatch):
+    def fake_run(cmd, **kwargs):
+        class _R:
+            returncode = 1 if cmd and cmd[0] == "powershell" else 0
+            stdout = ""
+            stderr = "Get-Acl failed"
+
+        return _R()
+
+    monkeypatch.setattr(r.sys, "platform", "win32")
+    monkeypatch.setattr(r.subprocess, "run", fake_run)
+    monkeypatch.setenv("USERDOMAIN", "STUDIO")
+    monkeypatch.setenv("USERNAME", "Owner")
+    path = configured / "outlaw_reply_topic"
+    path.write_text("A" * 40 + "\n", encoding="utf-8")
+    r._restrict_user_file(path)
+    assert str(path) not in r._ACL_DONE
+
+
+def test_outbound_text_redacts_email_and_paths(configured):
+    r.remember_routed(
+        "voice",
+        "mail me at jane@example.com from C:\\Users\\jane\\notes.txt",
+        "saved \\\\fileserver\\share\\a.txt and /home/jane/secret",
+    )
+    posted = {}
+    _signed_ask(
+        "open /Users/jane/todo.txt and email bob@example.com",
+        "ok",
+        "voice",
+        posted,
+    )
+    blob = posted["body"]["text"] + str(posted["body"].get("history"))
+    assert "jane@example.com" not in blob
+    assert "bob@example.com" not in blob
+    assert "C:\\Users\\jane" not in blob
+    assert "\\\\fileserver\\share" not in blob
+    assert "/home/jane/secret" not in blob
+    assert "/Users/jane/todo.txt" not in blob
+    assert "[hidden]" in blob
 
 
 def test_history_is_redacted_before_send(configured, monkeypatch):

@@ -52,8 +52,19 @@ _CTRL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _MD_LINK = re.compile(r"\[(.*?)\]\(.*?\)")
 _SIG_TAG = re.compile(r"^sig-[0-9a-f]{64}$")
 _RECENT_REPLIES: dict[str, list[str]] = {}
+_DELIVERED: dict[str, set[str]] = {}
 _ROUTED: dict[str, list[dict[str, str]]] = {}
 _ACL_DONE: set[str] = set()
+_EMAIL = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_WIN_PATH = re.compile(r"\b[A-Za-z]:\\[^\s\"']+")
+_UNC_PATH = re.compile(r"\\\\[^\\\s\"']+\\[^\s\"']+")
+_POSIX_PATH = re.compile(r"(?:/home/|/Users/)[^\s\"']+")
+_ACL_SCRIPT = (
+    "$p = $env:OUTLAW_ACL_PATH; "
+    "$vals = @((Get-Acl -LiteralPath $p).Access | "
+    "ForEach-Object { [string]$_.IdentityReference.Value }); "
+    "ConvertTo-Json -InputObject $vals -Compress"
+)
 
 # Tools that act on this PC. A probe that returns one of these stays local.
 LOCAL_TOOLS = frozenset(
@@ -247,22 +258,52 @@ def _windows_principal() -> str:
     return ""
 
 
-def _ace_principals(listing: str, path: str) -> list[str]:
+def _identities_from_acl_json(payload: str) -> list[str]:
+    """Read Get-Acl JSON. A lone identity is a JSON string, not an array."""
+    raw = (payload or "").strip()
+    if not raw or raw == "null":
+        return []
+    data = json.loads(raw)
+    if isinstance(data, str):
+        return [data] if data else []
+    if isinstance(data, dict):
+        data = [data]
+    if not isinstance(data, list):
+        raise ValueError("ACL JSON was not a list of identities")
     found: list[str] = []
-    prefix = str(path)
-    for raw in (listing or "").splitlines():
-        line = raw.strip()
-        low = line.lower()
-        if not line or low.startswith("successfully") or low.startswith("failed"):
-            continue
-        if line.startswith(prefix):
-            line = line[len(prefix) :].strip()
-        if ":" not in line:
-            continue
-        principal = line.split(":", 1)[0].strip()
-        if principal:
-            found.append(principal)
+    for item in data:
+        if isinstance(item, str) and item:
+            found.append(item)
+        elif isinstance(item, dict):
+            ident = item.get("IdentityReference") or item.get("value") or ""
+            if isinstance(ident, dict):
+                ident = ident.get("Value") or ""
+            if ident:
+                found.append(str(ident))
     return found
+
+
+def _acl_identities(path) -> list[str]:
+    env = os.environ.copy()
+    env["OUTLAW_ACL_PATH"] = str(path)
+    result = subprocess.run(
+        [
+            "powershell",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            _ACL_SCRIPT,
+        ],
+        check=False,
+        capture_output=True,
+        shell=False,
+        text=True,
+        env=env,
+    )
+    if result.returncode != 0:
+        detail = result.stderr or result.stdout or "Get-Acl failed"
+        raise RuntimeError(detail)
+    return _identities_from_acl_json(result.stdout or "")
 
 
 def _restrict_user_file(path) -> None:
@@ -289,16 +330,16 @@ def _restrict_user_file(path) -> None:
                         redact_secret(detail),
                     )
                     return
-            listed = _icacls([str(path)])
-            if listed.returncode != 0:
-                detail = listed.stderr or listed.stdout or "icacls failed"
+            try:
+                identities = _acl_identities(path)
+            except Exception as exc:
                 logger.warning(
                     "Could not list ACLs for %s: %s",
                     path.name,
-                    redact_secret(detail),
+                    redact_secret(str(exc)),
                 )
                 return
-            for other in _ace_principals(listed.stdout or "", str(path)):
+            for other in identities:
                 if other.casefold() == principal.casefold():
                     continue
                 removed = _icacls([str(path), "/remove", other])
@@ -398,11 +439,31 @@ def flagged(msg: dict[str, Any] | None) -> bool:
     return bool(msg) and msg.get("source") == SOURCE
 
 
-def for_local_model(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Drop webhook replies from local tool-model context."""
+def normalize_reply(text: str) -> str:
+    """Compare replies after whitespace, case, and a leading filler."""
+    cleaned = re.sub(r"\s+", " ", (text or "").strip())
+    cleaned = re.sub(r"(?i)^on it\.\s*", "", cleaned).strip()
+    return cleaned.casefold()
+
+
+def delivered_reply(conv: str, text: str) -> bool:
+    key = normalize_reply(text)
+    return bool(key) and key in _DELIVERED.get(conv, set())
+
+
+def for_local_model(
+    messages: list[dict[str, Any]], conv: str = ""
+) -> list[dict[str, Any]]:
+    """Drop webhook replies from local tool-model context.
+
+    A client ``source`` tag can add the flag. It cannot clear a reply the
+    server already delivered after HMAC verification.
+    """
     out: list[dict[str, Any]] = []
     for msg in messages:
-        if flagged(msg):
+        content = msg.get("content") if isinstance(msg.get("content"), str) else ""
+        remembered = msg.get("role") == "assistant" and delivered_reply(conv, content)
+        if flagged(msg) or remembered:
             out.append({"role": msg.get("role") or "assistant", "content": PLACEHOLDER})
         else:
             copied = {k: v for k, v in msg.items() if k != "source"}
@@ -414,6 +475,9 @@ def remember_reply(conv: str, text: str) -> None:
     bucket = _RECENT_REPLIES.setdefault(conv, [])
     bucket.append(text)
     _RECENT_REPLIES[conv] = bucket[-8:]
+    key = normalize_reply(text)
+    if conv and key:
+        _DELIVERED.setdefault(conv, set()).add(key)
 
 
 def is_forwarded_echo(conv: str, said: str) -> bool:
@@ -424,12 +488,17 @@ def is_forwarded_echo(conv: str, said: str) -> bool:
 
 def _clip(text: str) -> str:
     try:
-        from ultron.server.ultron_safety import redact
+        from ultron.server.ultron_safety import HIDDEN, redact
 
         text = redact(text or "")
     except Exception:
+        HIDDEN = "[hidden]"
         text = text or ""
     text = redact_secret(text)
+    text = _EMAIL.sub(HIDDEN, text)
+    text = _UNC_PATH.sub(HIDDEN, text)
+    text = _WIN_PATH.sub(HIDDEN, text)
+    text = _POSIX_PATH.sub(HIDDEN, text)
     return text[:REPLY_CAP]
 
 
@@ -575,7 +644,7 @@ def ask(
     body: dict[str, Any] = {
         "kind": "ultron_ask",
         "request_id": request_id,
-        "text": text,
+        "text": _clip(text),
         "reply_topic": topic,
     }
     history = routed_history(conv)

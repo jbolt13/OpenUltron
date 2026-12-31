@@ -33,9 +33,13 @@ Wake aliases when the name is Outlaw: `Outlaw`, `outlaws`, `out law`, `out-law`,
    `{"kind":"ultron_ask","request_id":"<uuid>","text":"...","reply_topic":"..."}`.
    When this session already has verified routed pairs, the body also includes
    optional `"history"`: up to 3 objects `{"q":"...","a":"..."}`, oldest first.
-   The server webhook client builds that field from an in-memory ring (cleared
-   on restart). It is redacted, each string capped at 2000 characters, and
-   omitted when empty. It is not taken from the local model context.
+   That history is sent to Outlaw so a follow-up has the last routed turns.
+   The server webhook client builds it from an in-memory ring (cleared on
+   restart). Before send, `text` and each history string are redacted with the
+   existing secret redaction, plus email addresses, Windows drive paths
+   (`C:\...`), UNC paths (`\\server\...`), and POSIX paths under `/home/` or
+   `/Users/`. Each string is capped at 2000 characters. The field is omitted
+   when empty. History is not taken from the local model context.
    Subscribe to `https://ntfy.sh/<reply_topic>/json?since=<unix>` **before**
    posting, and wait for the stream `open` event. `since` is the request start
    minus a few seconds so a fast reply is not lost. One `reply_topic` is stored
@@ -59,11 +63,16 @@ keep only the URL scheme and host.
 
 A verified webhook reply is ingested as `{text, source: "outlaw_webhook"}`
 before any filler is prepended. Desktop and HUD history store that `source`
-field on the entry. The HUD transcript can still show the reply. Messages
-built for the local tool-capable model replace a flagged entry with
-`[answered by Outlaw]`. Tool and Pilot calls are refused when the latest user
-message is provenance-flagged or empty. A user message that exactly repeats a
-recent webhook reply is ignored.
+field on the entry. The server also remembers the normalized text of each
+HMAC-verified reply it delivered, per conversation. An assistant turn whose
+text matches that record, including after an `On it.` filler prefix, is
+treated as `outlaw_webhook` even if the client omitted `source`. A client
+`source` tag can add the flag and cannot remove it. The HUD transcript can
+still show the reply. Messages built for the local tool-capable model replace
+a flagged entry with `[answered by Outlaw]`. Tool and Pilot calls are refused
+when the latest user message is provenance-flagged or empty. A user message
+that exactly repeats a recent webhook reply is ignored. Later user words are
+trusted.
 
 ## Ollama `/v1` context
 

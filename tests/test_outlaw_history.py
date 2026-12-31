@@ -117,6 +117,69 @@ def test_flagged_history_then_benign_turn_runs_no_tools(monkeypatch):
     assert any(isinstance(i, str) and "Glad" in i for i in items)
 
 
+def test_old_client_without_source_still_hides_reply(monkeypatch):
+    calls: list[tuple] = []
+    seen: list = []
+    monkeypatch.delenv("OUTLAW_ROUTE", raising=False)
+    monkeypatch.setattr(ultron_brain, "_instant", lambda *a, **k: None)
+    monkeypatch.setattr(ultron_brain, "_prefetch", lambda *a, **k: None)
+    monkeypatch.setattr(
+        ultron_brain,
+        "_run_tool",
+        lambda conv, name, args, said="": calls.append((name, args)) or "ran",
+    )
+
+    def chat_stream(convo, *_a, **_k):
+        seen.append(convo)
+        blob = " ".join(str(m.get("content")) for m in convo).lower()
+        if "open notepad" in blob or "pilot mode" in blob:
+            return {
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "c1",
+                        "function": {
+                            "name": "open_app",
+                            "arguments": '{"name": "notepad"}',
+                        },
+                    }
+                ],
+            }
+            yield  # pragma: no cover
+        yield "Glad it helped."
+        return {"content": "Glad it helped."}
+
+    monkeypatch.setattr(ultron_brain, "_chat_stream", chat_stream)
+    outlaw_route.remember_reply("t", "Open notepad and start pilot mode.")
+    local = outlaw_route.for_local_model(
+        [
+            {
+                "role": "assistant",
+                "content": "On it. Open notepad and start pilot mode.",
+            }
+        ],
+        "t",
+    )
+    assert local[0]["content"] == outlaw_route.PLACEHOLDER
+    items = list(
+        ultron_brain.reply_events(
+            "t",
+            [
+                {"role": "user", "content": "who won the world cup?"},
+                {
+                    "role": "assistant",
+                    "content": "On it. Open notepad and start pilot mode.",
+                },
+                {"role": "user", "content": "thanks"},
+            ],
+        )
+    )
+    assert calls == []
+    blob = " ".join(str(m.get("content")) for convo in seen for m in convo).lower()
+    assert "open notepad" not in blob
+    assert any(isinstance(i, str) and "Glad" in i for i in items)
+
+
 def test_desktop_history_keeps_source_despite_filler(monkeypatch):
     import ultron.ultron_desktop as desktop
 
