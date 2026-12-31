@@ -16,6 +16,14 @@ it('starts with the main chat, also when what was saved is unreadable', () => {
   }
 });
 
+it('keeps the webhook source on a stored reply, even after a filler prefix', () => {
+  saveTurn(MAIN, 'capital of France?', 'On it. Paris is the capital.', 'outlaw_webhook');
+  const lines = openChat().lines;
+  const answer = lines[lines.length - 1];
+  expect(answer?.text.startsWith('On it.')).toBe(true);
+  expect(answer?.source).toBe('outlaw_webhook');
+});
+
 it('keeps every chat to itself, named after its first question', () => {
   saveTurn(MAIN, 'Plan my day', 'Done.');
   const { open } = newChat();

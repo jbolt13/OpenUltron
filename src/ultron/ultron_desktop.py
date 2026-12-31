@@ -656,6 +656,29 @@ def _persona(text: str) -> str:
     return text
 
 
+def _split_status(chunk: str) -> tuple[str, list[dict], str]:
+    """Split reply text from \\x1e JSON status frames. `rest` is an unfinished frame."""
+    text = ""
+    events: list[dict] = []
+    i = 0
+    while True:
+        at = chunk.find("\x1e", i)
+        if at < 0:
+            text += chunk[i:]
+            return text, events, ""
+        text += chunk[i:at]
+        end = chunk.find("\n", at)
+        if end < 0:
+            return text, events, chunk[at:]
+        try:
+            ev = json.loads(chunk[at + 1 : end])
+        except json.JSONDecodeError:
+            ev = None
+        if isinstance(ev, dict):
+            events.append(ev)
+        i = end + 1
+
+
 class Brain:
     @classmethod
     def _system(cls) -> str:
@@ -699,6 +722,7 @@ class Brain:
         ]
         gen = self.mouth.gen
         full = pending = ""
+        source = ""
         try:
             with httpx.stream(
                 "POST",
@@ -708,33 +732,44 @@ class Brain:
                     "conversation_id": "desktop",
                     "messages": messages,
                     "spoken": True,
+                    "events": True,
                 },
             ) as r:
                 r.raise_for_status()
+                held = ""
                 for delta in r.iter_text():
                     if gen != self.mouth.gen:  # interrupted
                         break
-                    full += delta
-                    pending += delta
+                    held += delta
+                    text, events, held = _split_status(held)
+                    for ev in events:
+                        if (
+                            ev.get("type") == "source"
+                            and ev.get("source") == "outlaw_webhook"
+                        ):
+                            source = "outlaw_webhook"
+                    full += text
+                    pending += text
                     while m := re.match(r"^([\s\S]*?[.!?…।])(\s+)", pending):
                         self.mouth.say(_persona(m.group(1)))
                         pending = pending[m.end() :]
+                if held and not held.startswith("\x1e"):
+                    full += held
+                    pending += held
         except Exception as exc:
             log.warning("Brain request failed: %s", exc)
             full = full or "Sorry sir, I can't reach my brain right now."
             pending = pending or full
         if gen == self.mouth.gen:
             self.mouth.say(_persona(pending))
-        # History goes back to the cloud, so it keeps "my creator" (no name).
+        # History goes back to the server, so it keeps "my creator" (no name).
+        # The provenance flag is a field, not part of the spoken text, so a
+        # filler prefix such as "On it. " cannot hide a webhook reply.
         stored = full.strip()
-        try:
-            from ultron.server import outlaw_route
-
-            if outlaw_route.is_forwarded_echo("desktop", stored):
-                stored = outlaw_route.wrap_untrusted(stored)
-        except Exception:
-            pass
-        self.history.append({"role": "assistant", "content": stored})
+        entry: dict = {"role": "assistant", "content": stored}
+        if source == "outlaw_webhook":
+            entry["source"] = source
+        self.history.append(entry)
         return full
 
 

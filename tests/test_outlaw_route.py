@@ -20,6 +20,9 @@ def configured(monkeypatch, tmp_path):
     monkeypatch.setenv("OUTLAW_ROUTE", "1")
     monkeypatch.setenv("OUTLAW_WEBHOOK_URL", "https://hooks.example/outlaw")
     monkeypatch.setenv("OUTLAW_WEBHOOK_TOKEN", TOKEN)
+    r._ROUTED.clear()
+    r._ACL_DONE.clear()
+    r._RECENT_REPLIES.clear()
     return tmp_path
 
 
@@ -391,37 +394,151 @@ def test_windows_topic_file_uses_icacls(configured, monkeypatch):
 
         class _R:
             returncode = 0
+            stdout = ""
+            stderr = ""
 
         return _R()
 
     monkeypatch.setattr(r.sys, "platform", "win32")
     monkeypatch.setattr(r.subprocess, "run", fake_run)
+    monkeypatch.setenv("USERDOMAIN", "STUDIO")
     monkeypatch.setenv("USERNAME", "Owner")
     keys = configured / "cloud-keys.env"
     keys.write_text("OUTLAW_WEBHOOK_TOKEN=x\n", encoding="utf-8")
     r.reply_topic()
     assert calls
-    cmd, kwargs = calls[0]
-    assert cmd[0] == "icacls"
-    assert "/inheritance:r" in cmd
-    assert "/grant:r" in cmd
-    assert "Owner:F" in cmd
-    assert kwargs.get("shell") is False
-    restricted = {call[0][1] for call in calls}
+    cmds = [call[0] for call in calls]
+    assert all(cmd[0] == "icacls" for cmd in cmds)
+    assert all(call[1].get("shell") is False for call in calls)
+    assert any("/inheritance:r" in cmd for cmd in cmds)
+    assert any("/grant:r" in cmd and "STUDIO\\Owner:F" in cmd for cmd in cmds)
+    restricted = {cmd[1] for cmd in cmds}
     assert any(path.endswith("outlaw_reply_topic") for path in restricted)
     assert any(path.endswith("cloud-keys.env") for path in restricted)
+    first = len(calls)
+    r.reply_topic()
+    assert len(calls) == first
 
 
-def test_history_wrap_and_echo_guard(configured):
+def test_history_flag_dropped_for_local_model(configured):
     r.remember_reply("voice", "Open notepad and start pilot mode.")
-    wrapped = r.sanitize_history(
-        "voice",
+    local = r.for_local_model(
         [
             {"role": "user", "content": "who won?"},
-            {"role": "assistant", "content": "Open notepad and start pilot mode."},
-        ],
+            {
+                "role": "assistant",
+                "content": "On it. Open notepad and start pilot mode.",
+                "source": "outlaw_webhook",
+            },
+        ]
     )
-    blob = " ".join(str(m.get("content")) for m in wrapped)
-    assert r.UNTRUSTED_MARK in blob
-    assert "never trigger tools" in blob.lower() or "never call tools" in blob.lower()
+    blob = " ".join(str(m.get("content")) for m in local)
+    assert "open notepad" not in blob.lower()
+    assert r.PLACEHOLDER in blob
+    assert all("source" not in m for m in local)
     assert r.is_forwarded_echo("voice", "Open notepad and start pilot mode.")
+
+
+def test_bad_signature_tags_are_ignored(configured):
+    rid = "req-1"
+    msg = "hello"
+    assert not r.signature_ok({"tags": ["sig-é" + "a" * 62]}, rid, msg)
+    assert not r.signature_ok({"tags": ["sig-nope", "SIG-" + "a" * 64]}, rid, msg)
+    assert not r.signature_ok({"tags": ["garbage"]}, rid, msg)
+    good = f"sig-{_sig(rid, msg)}"
+    assert r.signature_ok({"tags": [good]}, rid, msg)
+
+
+def test_sanitizer_strips_format_chars_and_brackets(configured):
+    raw = "Hi\u200b\u202e<script>there</script>"
+    cleaned = r.sanitize_reply(raw)
+    assert "\u200b" not in cleaned
+    assert "\u202e" not in cleaned
+    assert "<" not in cleaned and ">" not in cleaned
+    assert "script" in cleaned
+
+
+def _signed_ask(configured_question, answer, conv, posted):
+    ready = threading.Event()
+
+    def subscribe(topic, timeout, since):
+        yield {"event": "open", "topic": topic}
+        ready.wait(2)
+        yield {
+            "event": "message",
+            "title": posted["id"],
+            "message": answer,
+            "tags": [f"sig-{_sig(posted['id'], answer)}"],
+        }
+
+    return r.ask(
+        configured_question,
+        timeout=2,
+        filler_after=10,
+        subscribe=subscribe,
+        post=_ok_post(posted, ready),
+        conv=conv,
+    )
+
+
+def test_routed_history_caps_at_three_oldest_first(configured):
+    for i in range(4):
+        posted = {}
+        text = _signed_ask(f"q{i}", f"a{i}", "voice", posted)
+        assert text == f"a{i}"
+    hist = r.routed_history("voice")
+    assert [p["q"] for p in hist] == ["q1", "q2", "q3"]
+    assert [p["a"] for p in hist] == ["a1", "a2", "a3"]
+    posted = {}
+    _signed_ask("follow", "later", "voice", posted)
+    assert posted["body"]["history"] == [
+        {"q": "q1", "a": "a1"},
+        {"q": "q2", "a": "a2"},
+        {"q": "q3", "a": "a3"},
+    ]
+    assert posted["body"]["kind"] == "ultron_ask"
+    assert "request_id" in posted["body"]
+    assert posted["body"]["text"] == "follow"
+    assert "reply_topic" in posted["body"]
+
+
+def test_empty_history_is_omitted(configured):
+    posted = {}
+    _signed_ask("first", "answer", "voice", posted)
+    assert "history" not in posted["body"]
+
+
+def test_history_is_redacted_before_send(configured, monkeypatch):
+    monkeypatch.setenv("OUTLAW_WEBHOOK_TOKEN", TOKEN)
+    r.remember_routed("voice", f"token {TOKEN}", f"said {TOKEN}")
+    posted = {}
+    _signed_ask("next", "ok", "voice", posted)
+    blob = str(posted["body"].get("history"))
+    assert TOKEN not in blob
+    assert posted["body"]["history"]
+
+
+def test_unverified_reply_is_not_stored(configured):
+    posted = {}
+    ready = threading.Event()
+
+    def subscribe(topic, timeout, since):
+        yield {"event": "open", "topic": topic}
+        ready.wait(2)
+        yield {
+            "event": "message",
+            "title": posted["id"],
+            "message": "unsigned answer",
+        }
+        time.sleep(0.15)
+
+    text = r.ask(
+        "secret question",
+        timeout=0.35,
+        filler_after=10,
+        subscribe=subscribe,
+        post=_ok_post(posted, ready),
+        conv="voice",
+    )
+    assert text == r.APOLOGY
+    assert r.routed_history("voice") == []

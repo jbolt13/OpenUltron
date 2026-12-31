@@ -853,7 +853,7 @@ def _attach_ollama_ctx(url: str, body: dict[str, Any]) -> None:
     # Only local Ollama on 127.0.0.1/localhost:11434. OmniRoute also binds localhost.
     parsed = urlparse(url)
     host = (parsed.hostname or "").lower()
-    if host not in ("127.0.0.1", "localhost") or parsed.port != 11434:
+    if host not in ("127.0.0.1", "localhost", "::1") or parsed.port != 11434:
         return
     body["options"] = {**(body.get("options") or {}), "num_ctx": _ollama_num_ctx()}
 
@@ -1390,8 +1390,13 @@ def _chat_stream(  # -> Generator[str, None, dict]
     }
 
 
+_TOOL_BLOCK: dict[str, bool] = {}
+
+
 def _run_tool(conv: str, name: str, args: dict[str, Any], said: str = "") -> str:
     """Run a tool; the result is redacted (secrets, OTPs, cards) before the cloud sees it, and logged."""
+    if _TOOL_BLOCK.get(conv):
+        return "Refused: this turn has no trusted user request."
     if name in _tools_off():
         result = _switched_off(name)
     else:
@@ -2343,8 +2348,17 @@ def reply_events(conv: str, messages: list[dict[str, Any]]):
     )
     from ultron.server import assistant_tools, outlaw_route
 
-    messages = outlaw_route.sanitize_history(conv, messages)
+    latest_user = next(
+        (m for m in reversed(messages) if m.get("role") == "user"),
+        None,
+    )
+    user_flagged = outlaw_route.flagged(latest_user)
+    _TOOL_BLOCK[conv] = user_flagged or not str(last or "").strip()
+    messages = outlaw_route.for_local_model(messages)
 
+    if user_flagged:
+        logger.info("Ignored a provenance-flagged user turn")
+        return
     if outlaw_route.is_forwarded_echo(conv, last):
         logger.info("Ignored echoed webhook reply: %s", last[:80])
         return
@@ -2373,7 +2387,8 @@ def reply_events(conv: str, messages: list[dict[str, Any]]):
     # A question while Pilot is on ("what am I holding?") is the brain's: Pilot would
     # refuse it with "I'm already driving" and never answer it (issue #250).
     if (
-        pilot_mode.active()
+        not _TOOL_BLOCK.get(conv)
+        and pilot_mode.active()
         and desktop_control_enabled()
         and pilot_mode.is_a_request(last) is not False
     ):
@@ -3625,15 +3640,16 @@ def ultron_history_add(request: Request, body: dict[str, Any]) -> dict[str, int]
         if not isinstance(text, str) or not text.strip() or not eid or eid in seen:
             continue
         seen.add(eid)
-        added.append(
-            {
-                "id": eid,
-                "ts": _upload_ts(e.get("ts")),
-                "role": e["role"],
-                "text": text[:4000],
-                "from": "phone" if e.get("from") == "phone" else "pc",
-            }
-        )
+        row = {
+            "id": eid,
+            "ts": _upload_ts(e.get("ts")),
+            "role": e["role"],
+            "text": text[:4000],
+            "from": "phone" if e.get("from") == "phone" else "pc",
+        }
+        if e.get("source") == "outlaw_webhook":
+            row["source"] = "outlaw_webhook"
+        added.append(row)
     if added:
         path = _history_file()
         path.parent.mkdir(parents=True, exist_ok=True)

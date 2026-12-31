@@ -154,7 +154,7 @@ export async function checkLink(): Promise<boolean> {
 }
 
 // ------------------------------------------------------------- shared history
-export type HistoryEntry = { id: string; ts: number; role: 'user' | 'ultron'; text: string; from?: string };
+export type HistoryEntry = { id: string; ts: number; role: 'user' | 'ultron'; text: string; from?: string; source?: string };
 
 function readQueue(): HistoryEntry[] {
   try {
@@ -190,13 +190,15 @@ async function flushQueue(): Promise<void> {
 export const dropQueue = (): void => localStorage.removeItem(QUEUE);
 
 /** Store one exchange in the shared history (or queue it until the PC is back). */
-export async function logTurn(user: string, reply: string): Promise<void> {
+export async function logTurn(user: string, reply: string, source?: string): Promise<void> {
   const ts = Date.now() / 1000;
   const from = onPhone() ? 'phone' : 'pc';
   const id = () => `${from}-${crypto.randomUUID()}`;
+  const answer: HistoryEntry = { id: id(), ts: ts + 0.001, role: 'ultron', text: reply, from };
+  if (source === 'outlaw_webhook') answer.source = source;
   const entries: HistoryEntry[] = [
     { id: id(), ts, role: 'user', text: user, from },
-    { id: id(), ts: ts + 0.001, role: 'ultron', text: reply, from },
+    answer,
   ];
   if (isSynced() && (await postHistory(entries, authHeaders()))) return;
   if (onPhone()) localStorage.setItem(QUEUE, JSON.stringify([...readQueue(), ...entries].slice(-400)));

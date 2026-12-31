@@ -3,7 +3,7 @@
  * other chat stays on the phone and keeps its own context. Only questions to the AI and their
  * answers are kept, like in the shared history: what a command read out is not stored.
  */
-export type ChatLine = { ts: number; role: 'user' | 'ultron'; text: string };
+export type ChatLine = { ts: number; role: 'user' | 'ultron'; text: string; source?: string };
 export type Chat = { id: string; title: string; lines: ChatLine[] };
 export type Chats = { open: string; list: Chat[]; clearedAt: number }; // newest first; clearedAt: main chat deleted
 
@@ -49,11 +49,14 @@ const change = (id: string, patch: (c: Chat) => Partial<Chat>): Chats => {
 export const setLines = (id: string, lines: ChatLine[]): Chats => change(id, () => ({ lines: lines.slice(-MAX_LINES) }));
 
 /** Add one question and its answer. The first question names the chat. */
-export function saveTurn(id: string, user: string, reply: string): Chats {
+export function saveTurn(id: string, user: string, reply: string, source?: string): Chats {
   const ts = Date.now() / 1000;
+  const answer = source === 'outlaw_webhook'
+    ? { ts, role: 'ultron' as const, text: reply, source }
+    : { ts, role: 'ultron' as const, text: reply };
   return change(id, (c) => ({
     title: c.title || user.slice(0, 40),
-    lines: [...c.lines, { ts, role: 'user' as const, text: user }, { ts, role: 'ultron' as const, text: reply }].slice(-MAX_LINES),
+    lines: [...c.lines, { ts, role: 'user' as const, text: user }, answer].slice(-MAX_LINES),
   }));
 }
 

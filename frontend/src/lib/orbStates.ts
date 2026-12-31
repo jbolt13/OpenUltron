@@ -93,7 +93,8 @@ export type BrainErrorDetail = {
 export type OrbEvent =
   | { type: 'effort'; level: Effort; round?: number }
   | { type: 'tool'; name: string; phase: 'start' | 'end' }
-  | { type: 'error'; detail?: BrainErrorDetail };
+  | { type: 'error'; detail?: BrainErrorDetail }
+  | { type: 'source'; source: string };
 
 export const FRAME_MARK = '\x1e';
 

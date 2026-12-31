@@ -136,7 +136,11 @@ const NEW_CHAT = /^\W*(ultron\W+)?(start (a )?)?(new|fresh) (conversation|chat)\
 const asLog = (lines: (ChatLine & { from?: string })[]): Line[] => lines.map((e) => ({ role: e.role, text: e.text, meta: e.from === 'phone' ? 'phone' : undefined }));
 /** What the model gets of an earlier chat: nothing from before the last "new conversation". */
 const asHistory = (lines: ChatLine[]) =>
-  lines.filter((e) => e.ts > Number(localStorage.getItem(FRESH_KEY) || 0)).slice(-10).map((e) => ({ role: e.role === 'ultron' ? 'assistant' : 'user', content: e.text }));
+  lines.filter((e) => e.ts > Number(localStorage.getItem(FRESH_KEY) || 0)).slice(-10).map((e) => ({
+    role: e.role === 'ultron' ? 'assistant' : 'user',
+    content: e.text,
+    ...(e.source === 'outlaw_webhook' ? { source: e.source } : {}),
+  }));
 const FOLLOW_UP_MS = 30000; // wake word needed again after 30 s of quiet
 // Saying just one of these while Ultron talks stops it, with no reply.
 const LEARN_VOICE = /\b(learn|train on|record|set up|remember) my voice\b/i;
@@ -424,7 +428,7 @@ export function UltronPage() {
   const pullChat = useCallback(async () => {
     const past = (await fetchHistory(MAX_LINES)).filter((e) => e.ts > readChats().clearedAt);
     const main = readChats().list.find((c) => c.id === MAIN)!;
-    if (past.length && (isSynced() || !main.lines.length)) keepChats(() => setLines(MAIN, past.map(({ ts, role, text }) => ({ ts, role, text }))));
+    if (past.length && (isSynced() || !main.lines.length)) keepChats(() => setLines(MAIN, past.map(({ ts, role, text, source }) => ({ ts, role, text, ...(source === 'outlaw_webhook' ? { source } : {}) }))));
     return openChat().lines;
   }, [keepChats]);
   const relink = useCallback(async () => {
@@ -681,7 +685,8 @@ export function UltronPage() {
 
   const abortRef = useRef<AbortController | null>(null);
   const sourceRef = useRef<AudioBufferSourceNode | null>(null);
-  const historyRef = useRef<Array<{ role: string; content: string }>>([]);
+  const historyRef = useRef<Array<{ role: string; content: string; source?: string }>>([]);
+  const replySourceRef = useRef('');
   const replyRef = useRef(''); // the reply so far, kept if a new question cuts it off
   const runIdRef = useRef(0);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -1191,6 +1196,7 @@ export function UltronPage() {
       if (h.length && h[h.length - 1].role === 'user')
         h.push({ role: 'assistant', content: `${replyRef.current.trimEnd()}…` });
       replyRef.current = '';
+      replySourceRef.current = '';
       historyRef.current.push({ role: 'user', content: text });
       // A worked example pins the persona harder than the system prompt alone:
       // Nemotron otherwise falls back to "I'm a model trained by NVIDIA".
@@ -1338,6 +1344,9 @@ export function UltronPage() {
               if (ev.phase === 'start' && visionRef.current && /^(browser_|desktop_|open_app|open_website)/.test(ev.name))
                 visionMini.current?.();
             }
+            else if (ev.type === 'source' && ev.source === 'outlaw_webhook') {
+              replySourceRef.current = 'outlaw_webhook';
+            }
             else if (ev.type === 'error') {
               brainReportedError = true;
               orbBeat('errorAt');
@@ -1432,8 +1441,8 @@ export function UltronPage() {
       // Saved before it is spoken: a reply you stop listening to stays in the chat.
       if (full && onPhone()) {
         const reply = cleanForSpeech(full, s.creator);
-        keepChats(() => saveTurn(chat, text, reply));
-        if (chat === MAIN) void logTurn(text, reply); // the PC shares this one; the others stay on the phone
+        keepChats(() => saveTurn(chat, text, reply, replySourceRef.current || undefined));
+        if (chat === MAIN) void logTurn(text, reply, replySourceRef.current || undefined); // the PC shares this one; the others stay on the phone
       }
       speak(pending);
       await playing;
@@ -1442,8 +1451,12 @@ export function UltronPage() {
       if (full) orbBeat('doneAt');
       orbRef.current.effort = 'easy';
       // History goes back to the cloud, so store it without the creator's name.
-      historyRef.current.push({ role: 'assistant', content: cleanForSpeech(full) });
-      if (full && !onPhone()) void logTurn(text, cleanForSpeech(full, s.creator)); // PC and phone share it
+      historyRef.current.push({
+        role: 'assistant',
+        content: cleanForSpeech(full),
+        ...(replySourceRef.current === 'outlaw_webhook' ? { source: 'outlaw_webhook' } : {}),
+      });
+      if (full && !onPhone()) void logTurn(text, cleanForSpeech(full, s.creator), replySourceRef.current || undefined); // PC and phone share it
       awakeRef.current = Date.now() + FOLLOW_UP_MS;
       markSpoke();
       setAwakeUntil(awakeRef.current);
