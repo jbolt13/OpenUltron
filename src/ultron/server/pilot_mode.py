@@ -211,6 +211,12 @@ def active() -> bool:
 # way round: only a clearly interrogative shape is the brain's, and everything else —
 # "can/could/would/will you ..." included, since that is nearly always an order — is
 # Pilot's.
+def _wake() -> re.Pattern[str]:
+    from ultron.assistant_identity import wake_prefix
+
+    return wake_prefix()
+
+
 _WAKE = re.compile(r"^\s*(?:hey|ok|okay|so|and)?[\s,]*(?:ultron)[\s,.:!]*", re.I)
 _WH = re.compile(
     r"^\s*(?:what|what's|whats|who|who's|whose|where|when|why|how|which)\b", re.I
@@ -227,7 +233,8 @@ _AUX = re.compile(r"^\s*(?:is|are|was|were|do you|does|did|am i|have you)\b", re
 def is_a_request(text: str) -> bool:
     """True for an order Pilot can carry out ("open Calculator", "can you click Save"),
     False for a question ("what am I holding?", "are you there?")."""
-    body = _WAKE.sub("", text or "", count=1)
+    body = _wake().sub("", text or "", count=1)
+    body = _WAKE.sub("", body, count=1)
     while m := _POLITE.match(body):
         body = body[m.end() :]
     return not (_WH.match(body) or _AUX.match(body))  # "where is Save", "is it open?"

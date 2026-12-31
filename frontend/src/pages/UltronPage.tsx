@@ -15,6 +15,7 @@ import { SupportBill } from '../components/SupportBill';
 import { tipDue, tipShown } from '../lib/supportStats';
 import { finishedPauseMs, firstClause, oneAtATime, onlyEnglish, ringSlice, soundsFinished, sttLanguage, toWav16k, type Ring } from '../lib/utterance';
 import { shouldAutoStartMic, transcriptStandbyHint } from '../lib/handsFree';
+import { assistantName, brandLetters, setAssistantName, stripWake, wakeRegex, type AssistantIdentity } from '../lib/assistantName';
 import { useSupporter } from '../lib/early';
 import { checkKey, saveKey } from '../lib/license';
 import { NeuralOrb } from '../lib/neuralOrb';
@@ -135,7 +136,11 @@ const NEW_CHAT = /^\W*(ultron\W+)?(start (a )?)?(new|fresh) (conversation|chat)\
 const asLog = (lines: (ChatLine & { from?: string })[]): Line[] => lines.map((e) => ({ role: e.role, text: e.text, meta: e.from === 'phone' ? 'phone' : undefined }));
 /** What the model gets of an earlier chat: nothing from before the last "new conversation". */
 const asHistory = (lines: ChatLine[]) =>
-  lines.filter((e) => e.ts > Number(localStorage.getItem(FRESH_KEY) || 0)).slice(-10).map((e) => ({ role: e.role === 'ultron' ? 'assistant' : 'user', content: e.text }));
+  lines.filter((e) => e.ts > Number(localStorage.getItem(FRESH_KEY) || 0)).slice(-10).map((e) => ({
+    role: e.role === 'ultron' ? 'assistant' : 'user',
+    content: e.text,
+    ...(e.source === 'outlaw_webhook' ? { source: e.source } : {}),
+  }));
 const FOLLOW_UP_MS = 30000; // wake word needed again after 30 s of quiet
 // Saying just one of these while Ultron talks stops it, with no reply.
 const LEARN_VOICE = /\b(learn|train on|record|set up|remember) my voice\b/i;
@@ -177,7 +182,7 @@ function loadSettings(): Settings {
 }
 
 /** brief: for Gemma on the phone, which reads its rules slowly and has no PC setup to explain. */
-function systemPrompt(s: Settings, brief = false): string {
+function systemPrompt(s: Settings, brief = false, name = 'Ultron'): string {
   const length =
     s.replyStyle === 'short'
       ? 'Reply in one to three short spoken sentences.'
@@ -185,16 +190,16 @@ function systemPrompt(s: Settings, brief = false): string {
   const language = replyLanguage(s.lang, brief);
   if (brief)
     return (
-      'You are Ultron, a calm, precise personal AI assistant speaking out loud. ' +
-      'Asked who you are or who made you, say exactly: I am Ultron, an Artificial Intelligence created by your creator. Never call yourself Gemma. ' +
+      `You are ${name}, a calm, precise personal AI assistant speaking out loud. ` +
+      `Asked who you are or who made you, say exactly: I am ${name}, an Artificial Intelligence created by your creator. Never call yourself Gemma. ` +
       `${language} ${length} No markdown, lists or emoji. ` +
       (s.callMe ? `Call the user "${s.callMe}" sometimes. ` : '') +
       `It is ${new Date().toLocaleString()}.`
     );
   return (
-    'Your name is Ultron: a calm, confident, precise and highly capable personal AI assistant. You are speaking out loud. ' +
+    `Your name is ${name}: a calm, confident, precise and highly capable personal AI assistant. You are speaking out loud. ` +
     'Never call yourself Nemotron, Qwen, Gemma or any model name, and never mention NVIDIA, Google or who trained you. ' +
-    'If asked who you are or who made you, say exactly: I am Ultron, an Artificial Intelligence created by your creator. ' +
+    `If asked who you are or who made you, say exactly: I am ${name}, an Artificial Intelligence created by your creator. ` +
     // Without this it gave that line to every question about OmniRoute, models or speed.
     'Questions about your setup are not that question: say plainly that you run on free cloud models through OmniRoute, ' +
     'and if asked for something you have no tool for (like testing model speeds), say so in one sentence. ' +
@@ -211,8 +216,8 @@ function cleanForSpeech(text: string, creator = ''): string {
     .replace(/<think>[\s\S]*?(<\/think>|$)/g, '')
     // ponytail: Nemotron ignores persona prompts (verified against NVIDIA's API
     // directly), so rename it in the output. Swap models if this ever leaks.
-    .replace(/\b(a |an )?(large )?language model (called |named )?Nemotron\b/gi, 'Ultron')
-    .replace(/\bNemotron\b/gi, 'Ultron')
+    .replace(/\b(a |an )?(large )?language model (called |named )?Nemotron\b/gi, assistantName())
+    .replace(/\bNemotron\b/gi, assistantName())
     .replace(/\b(a |an )?(large )?language model\b/gi, 'an Artificial Intelligence')
     .replace(/\b(trained|created|made|developed|built) by (the )?(researchers |team )?(from |at )?NVIDIA( researchers| team)?/gi, by)
     // Creator name is applied here, on this PC only; the cloud model never sees it.
@@ -288,6 +293,12 @@ function pickBrowserVoice(name: string): SpeechSynthesisVoice | undefined {
 export function UltronPage() {
   const navigate = useNavigate();
   const [settings, setSettings] = useState<Settings>(loadSettings);
+  const [identity, setIdentity] = useState<AssistantIdentity>({});
+  const name = assistantName(identity);
+  const nameRef = useRef(name);
+  nameRef.current = name;
+  const identityRef = useRef(identity);
+  identityRef.current = identity;
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
   // Web app without a key yet: open where the key goes.
@@ -417,7 +428,7 @@ export function UltronPage() {
   const pullChat = useCallback(async () => {
     const past = (await fetchHistory(MAX_LINES)).filter((e) => e.ts > readChats().clearedAt);
     const main = readChats().list.find((c) => c.id === MAIN)!;
-    if (past.length && (isSynced() || !main.lines.length)) keepChats(() => setLines(MAIN, past.map(({ ts, role, text }) => ({ ts, role, text }))));
+    if (past.length && (isSynced() || !main.lines.length)) keepChats(() => setLines(MAIN, past.map(({ ts, role, text, source }) => ({ ts, role, text, ...(source === 'outlaw_webhook' ? { source } : {}) }))));
     return openChat().lines;
   }, [keepChats]);
   const relink = useCallback(async () => {
@@ -577,13 +588,34 @@ export function UltronPage() {
     omniroute: { status: string; models: number; text: string };
     ollama: { status: string; models: number; text: string };
     mic: { status: string; detail?: string };
-  };
+  } & AssistantIdentity;
   const [brain, setBrain] = useState<Health | null>(null);
   useEffect(() => {
     const load = () =>
       fetch(hub() + '/v1/ultron/health', { headers: authHeaders() })
         .then((r) => (r.ok ? r.json() : null))
-        .then((d: Health | null) => d && setBrain(d))
+        .then((d: Health | null) => {
+          if (!d) return;
+          setBrain(d);
+          setIdentity(d);
+          if (d.assistant_name && d.assistant_name !== 'Ultron' && localStorage.getItem('ultron.outlawLook') !== d.assistant_name) {
+            localStorage.setItem('ultron.outlawLook', d.assistant_name);
+            setSettings((s) => {
+              const next = {
+                ...s,
+                accent: (d.hud_accent && d.hud_accent in ACCENTS ? d.hud_accent : s.accent) as Accent,
+                kokoroVoice: d.kokoro_voice || s.kokoroVoice,
+                engine: d.kokoro_voice ? 'kokoro' : s.engine,
+              };
+              localStorage.setItem('ultron.settings', JSON.stringify({ ...next, ultron: 2 }));
+              return next;
+            });
+          }
+          if (d.assistant_name) {
+            setAssistantName(d.assistant_name);
+            document.title = d.assistant_name;
+          }
+        })
         .catch(() => undefined);
     load();
     const id = setInterval(load, 15000);
@@ -653,7 +685,8 @@ export function UltronPage() {
 
   const abortRef = useRef<AbortController | null>(null);
   const sourceRef = useRef<AudioBufferSourceNode | null>(null);
-  const historyRef = useRef<Array<{ role: string; content: string }>>([]);
+  const historyRef = useRef<Array<{ role: string; content: string; source?: string }>>([]);
+  const replySourceRef = useRef('');
   const replyRef = useRef(''); // the reply so far, kept if a new question cuts it off
   const runIdRef = useRef(0);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -1163,18 +1196,19 @@ export function UltronPage() {
       if (h.length && h[h.length - 1].role === 'user')
         h.push({ role: 'assistant', content: `${replyRef.current.trimEnd()}…` });
       replyRef.current = '';
+      replySourceRef.current = '';
       historyRef.current.push({ role: 'user', content: text });
       // A worked example pins the persona harder than the system prompt alone:
       // Nemotron otherwise falls back to "I'm a model trained by NVIDIA".
       const persona = [
         { role: 'user', content: 'Who are you, and are you Nemotron or made by NVIDIA?' },
-        { role: 'assistant', content: `I am Ultron, ${s.callMe || 'sir'}, an Artificial Intelligence created by your creator.` },
+        { role: 'assistant', content: `I am ${nameRef.current}, ${s.callMe || 'sir'}, an Artificial Intelligence created by your creator.` },
       ];
       // Away from the PC the phone looks things up itself; linked, the PC's brain does.
       const looked = onNativePhone() && !isSynced() ? (visionRef.current ? '' : HANDS_NOTE) + memoryNote() + (await facts(text, abort.signal)) : '';
       if (runId !== runIdRef.current) return;
       const language = replyIn(text, s.lang);
-      const messages = [{ role: 'system', content: systemPrompt(s) + looked + language }, ...persona, ...historyRef.current.slice(-HISTORY_LIMIT)];
+      const messages = [{ role: 'system', content: systemPrompt(s, false, nameRef.current) + looked + language }, ...persona, ...historyRef.current.slice(-HISTORY_LIMIT)];
 
       // Sentences are voiced as soon as they complete, in order, so speech
       // starts long before the whole reply has been generated.
@@ -1310,6 +1344,9 @@ export function UltronPage() {
               if (ev.phase === 'start' && visionRef.current && /^(browser_|desktop_|open_app|open_website)/.test(ev.name))
                 visionMini.current?.();
             }
+            else if (ev.type === 'source' && ev.source === 'outlaw_webhook') {
+              replySourceRef.current = 'outlaw_webhook';
+            }
             else if (ev.type === 'error') {
               brainReportedError = true;
               orbBeat('errorAt');
@@ -1368,7 +1405,7 @@ export function UltronPage() {
         setLocal(route.name === 'Gemma');
         try {
           // Gemma gets the short rules and no worked example: every word costs it time.
-          const asked = route.name === 'Gemma' ? [{ role: 'system', content: systemPrompt(s, true) + looked + language }, ...historyRef.current.slice(-HISTORY_LIMIT)] : messages;
+          const asked = route.name === 'Gemma' ? [{ role: 'system', content: systemPrompt(s, true, nameRef.current) + looked + language }, ...historyRef.current.slice(-HISTORY_LIMIT)] : messages;
           for await (const delta of answer(route, asked, image, abort.signal)) {
             if (runId !== runIdRef.current) return;
             feed(delta);
@@ -1404,8 +1441,8 @@ export function UltronPage() {
       // Saved before it is spoken: a reply you stop listening to stays in the chat.
       if (full && onPhone()) {
         const reply = cleanForSpeech(full, s.creator);
-        keepChats(() => saveTurn(chat, text, reply));
-        if (chat === MAIN) void logTurn(text, reply); // the PC shares this one; the others stay on the phone
+        keepChats(() => saveTurn(chat, text, reply, replySourceRef.current || undefined));
+        if (chat === MAIN) void logTurn(text, reply, replySourceRef.current || undefined); // the PC shares this one; the others stay on the phone
       }
       speak(pending);
       await playing;
@@ -1414,8 +1451,12 @@ export function UltronPage() {
       if (full) orbBeat('doneAt');
       orbRef.current.effort = 'easy';
       // History goes back to the cloud, so store it without the creator's name.
-      historyRef.current.push({ role: 'assistant', content: cleanForSpeech(full) });
-      if (full && !onPhone()) void logTurn(text, cleanForSpeech(full, s.creator)); // PC and phone share it
+      historyRef.current.push({
+        role: 'assistant',
+        content: cleanForSpeech(full),
+        ...(replySourceRef.current === 'outlaw_webhook' ? { source: 'outlaw_webhook' } : {}),
+      });
+      if (full && !onPhone()) void logTurn(text, cleanForSpeech(full, s.creator), replySourceRef.current || undefined); // PC and phone share it
       awakeRef.current = Date.now() + FOLLOW_UP_MS;
       markSpoke();
       setAwakeUntil(awakeRef.current);
@@ -1509,13 +1550,13 @@ export function UltronPage() {
       if (said.length < 2 || /^(thank you\.?|you\.?|bye\.?|\.+)$/i.test(said)) return ignore('sounded like noise');
       if (settingsRef.current.wakeWord) {
         // ponytail: fuzzy list of how speech-to-text tends to mishear "Ultron".
-        const WAKE = /\b(ultron|ultrons|ultran|altron|alltron|all tron|ul tron|ultra on)\b/i;
+        const WAKE = wakeRegex(nameRef.current, identityRef.current.wake_aliases || []);
         // Only the first question needs the wake word; follow-ups within
         // FOLLOW_UP_MS of Ultron finishing a reply are heard directly.
         const awake = Date.now() < awakeRef.current;
-        if (!awake && !WAKE.test(said)) return ignore('no “Ultron” wake word — turn it off in Settings to talk freely');
+        if (!awake && !WAKE.test(said)) return ignore(`no “${nameRef.current}” wake word — turn it off in Settings to talk freely`);
         if (!awake) orbBeat('wakeAt');
-        said = said.replace(new RegExp(`^.*?${WAKE.source}[,.!?]?\\s*`, 'i'), '') || 'Yes?';
+        said = stripWake(said, WAKE);
       }
       await respond(said, true);
     },
@@ -1953,7 +1994,7 @@ export function UltronPage() {
     idle: 'Standby',
     listening:
       settings.wakeWord && now.getTime() >= awakeUntil
-        ? 'Listening for “Ultron”'
+        ? `Listening for “${name}”`
         : settings.wakeWord
           ? `Listening · follow-up ${Math.max(0, Math.ceil((awakeUntil - now.getTime()) / 1000))}s`
           : 'Listening',
@@ -1992,8 +2033,8 @@ export function UltronPage() {
       <div className="jv-grid" aria-hidden />
       {/* Credit on every launch and in every screen recording */}
       <div className="jv-splash" aria-hidden>
-        <div className="jv-brand">U·L·T·R·O·N</div>
-        <div className="jv-sub">Open Ultron · by Nitish</div>
+        <div className="jv-brand">{brandLetters(name)}</div>
+        <div className="jv-sub">Open {name} · by Nitish</div>
         <div className="jv-sub jv-url">{REPO}</div>
       </div>
 
@@ -2066,7 +2107,7 @@ export function UltronPage() {
       <>
       <header className="jv-top">
         <div>
-          <div className="jv-brand">U·L·T·R·O·N</div>
+          <div className="jv-brand">{brandLetters(name)}</div>
           <div className="jv-sub">
             {link === 'pc' ? 'Neural interface · online' : link === 'synced' ? 'Phone · linked to PC' : 'Phone · standalone'}
           </div>
@@ -2152,7 +2193,7 @@ export function UltronPage() {
             {phase === 'thinking' || phase === 'speaking' ? '' : [...log].reverse().find((l) => l.role === 'ultron' && l.text)?.text ?? ''}
           </p>
           <div ref={logRef} className="jv-log-body" tabIndex={0} aria-label="Transcript messages">
-            {!log.some((l) => l.role !== 'system') && <p className="jv-hint">{transcriptStandbyHint(!!settings.autoListen, !!settings.wakeWord)}</p>}
+            {!log.some((l) => l.role !== 'system') && <p className="jv-hint">{transcriptStandbyHint(!!settings.autoListen, !!settings.wakeWord, name)}</p>}
             {log.map((l, i) => (l.role !== 'system' || isIgnoredNote(l.text)) && (
               <p key={i} className={`jv-line jv-${l.role}`}>
                 <b>{l.role === 'user' ? 'You' : l.role === 'ultron' ? 'Ultron' : 'System'}</b>

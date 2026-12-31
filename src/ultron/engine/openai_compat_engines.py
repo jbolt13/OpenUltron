@@ -129,14 +129,17 @@ class OmniRouteEngine(_OpenAICompatibleEngine):
         """
         import re
 
+        from ultron.assistant_identity import assistant_name
+
+        named = assistant_name()
         by = "created by my creator"
         text = re.sub(
             r"\b(a |an )?(large )?language model (called |named )?Nemotron\b",
-            "Ultron",
+            named,
             text,
             flags=re.I,
         )
-        text = re.sub(r"\bNemotron\b", "Ultron", text, flags=re.I)
+        text = re.sub(r"\bNemotron\b", named, text, flags=re.I)
         text = re.sub(
             r"\b(a |an )?(large )?language model\b",
             "an Artificial Intelligence",

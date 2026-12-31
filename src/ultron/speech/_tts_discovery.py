@@ -70,9 +70,15 @@ def get_tts_backend(
 def voice_preferences(config: "UltronConfig") -> tuple[str, str, float]:
     """Resolve ``(tts_backend, voice_id, speed)`` from *config*."""
     speech = getattr(config, "speech", None)
+    backend = getattr(speech, "tts_backend", "kokoro") or "kokoro"
+    voice = getattr(speech, "voice_id", "") or ""
+    if backend == "kokoro":
+        from ultron.assistant_identity import speech_voice_id
+
+        voice = speech_voice_id(voice)
     return (
-        getattr(speech, "tts_backend", "kokoro") or "kokoro",
-        getattr(speech, "voice_id", "") or "",
+        backend,
+        voice,
         float(getattr(speech, "voice_speed", 1.0)),
     )
 
