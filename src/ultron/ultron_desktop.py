@@ -726,7 +726,15 @@ class Brain:
         if gen == self.mouth.gen:
             self.mouth.say(_persona(pending))
         # History goes back to the cloud, so it keeps "my creator" (no name).
-        self.history.append({"role": "assistant", "content": full.strip()})
+        stored = full.strip()
+        try:
+            from ultron.server import outlaw_route
+
+            if outlaw_route.is_forwarded_echo("desktop", stored):
+                stored = outlaw_route.wrap_untrusted(stored)
+        except Exception:
+            pass
+        self.history.append({"role": "assistant", "content": stored})
         return full
 
 

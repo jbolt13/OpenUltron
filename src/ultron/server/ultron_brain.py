@@ -844,13 +844,16 @@ def _ollama_num_ctx() -> int:
     for key in ("OLLAMA_CONTEXT_LENGTH", "ULTRON_NUM_CTX"):
         raw = os.environ.get(key, "").strip()
         if raw.isdigit() and int(raw) > 0:
-            return int(raw)
+            n = int(raw)
+            return max(2048, min(32768, n))
     return 8192
 
 
 def _attach_ollama_ctx(url: str, body: dict[str, Any]) -> None:
-    # Only the local Ollama OpenAI-compat port. OmniRoute also binds localhost.
-    if ":11434" not in url:
+    # Only local Ollama on 127.0.0.1/localhost:11434. OmniRoute also binds localhost.
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if host not in ("127.0.0.1", "localhost") or parsed.port != 11434:
         return
     body["options"] = {**(body.get("options") or {}), "num_ctx": _ollama_num_ctx()}
 
@@ -2040,7 +2043,8 @@ def _instant(conv: str, said: str) -> str | None:
     said = assistant_identity.strip_wake(said.strip()) or said.strip()
     name = assistant_identity.assistant_name()
     if name.casefold() != "ultron":
-        said = re.sub(rf"\b{re.escape(name)}\b", "ultron", said, flags=re.I)
+        # Only the leading/wake position, never a later mention in the sentence.
+        said = re.sub(rf"^\W*{re.escape(name)}\b", "ultron", said, count=1, flags=re.I)
     text = _FILLER.sub("", said.strip())
     for pat, act in _INSTANT:
         m = pat.fullmatch(text)
@@ -2337,8 +2341,13 @@ def reply_events(conv: str, messages: list[dict[str, Any]]):
         (m.get("content") or "" for m in reversed(messages) if m.get("role") == "user"),
         "",
     )
-    from ultron.server import assistant_tools
+    from ultron.server import assistant_tools, outlaw_route
 
+    messages = outlaw_route.sanitize_history(conv, messages)
+
+    if outlaw_route.is_forwarded_echo(conv, last):
+        logger.info("Ignored echoed webhook reply: %s", last[:80])
+        return
     if assistant_tools.is_own_echo(last):  # the mic caught Ultron (either app)
         logger.info("Ignored Ultron's own voice: %s", last[:80])
         return
@@ -2371,12 +2380,10 @@ def reply_events(conv: str, messages: list[dict[str, Any]]):
         yield from pilot_mode.run(conv, last)
         return
 
-    from ultron.server import outlaw_route
-
     if outlaw_route.active():
         tools = outlaw_route.probe_tool_names(last)
         if outlaw_route.decide(last, tool_names=tools or None) == "webhook":
-            yield from outlaw_route.speak_answer(last)
+            yield from outlaw_route.speak_answer(last, conv)
             return
 
     from ultron.server import assistant_tools

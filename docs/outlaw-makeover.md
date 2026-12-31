@@ -29,23 +29,35 @@ Wake aliases when the name is Outlaw: `Outlaw`, `outlaws`, `out law`, `out-law`,
 1. Instant commands (time, volume, media, open well-known apps, Pilot on/off, …) stay local.
 2. An active Pilot request stays local.
 3. A quick local-model probe with tools: if it returns a local PC/desktop/browser/media/memory tool, the existing brain runs it.
-4. Otherwise the text is POSTed to `OUTLAW_WEBHOOK_URL` as
+4. Otherwise the text is POSTed to `OUTLAW_WEBHOOK_URL` (https only) as
    `{"kind":"ultron_ask","request_id":"<uuid>","text":"...","reply_topic":"..."}`.
-   The reply is plain text on `https://ntfy.sh/<reply_topic>` with `X-Title` =
-   `request_id`. Subscribe to `/json` **before** posting. One `reply_topic` is
-   stored per install in `OPENJARVIS_HOME/outlaw_reply_topic` (mode 0600).
-5. If the reply takes longer than about 2 s, speak `On it.` once. Time out at
+   Subscribe to `https://ntfy.sh/<reply_topic>/json?since=<unix>` **before**
+   posting, and wait for the stream `open` event. `since` is the request start
+   minus a few seconds so a fast reply is not lost. One `reply_topic` is stored
+   per install in `OPENJARVIS_HOME/outlaw_reply_topic` (mode 0600; on Windows,
+   icacls owner-only).
+5. The reply is plain text on that topic with `X-Title` = `request_id` and
+   `X-Tags: sig-<hex>`, where hex is lowercase
+   `HMAC-SHA256(key=OUTLAW_WEBHOOK_TOKEN, message=request_id + "\n" + message)`.
+   In the ntfy JSON event the tag is `tags: ["sig-<hex>"]`. Unsigned or
+   mis-signed messages are ignored. The spoken reply is capped at 2000
+   characters; control characters and markdown are stripped.
+6. If the reply takes longer than about 2 s, speak `On it.` once. Time out at
    about 90 s with a short apology.
-6. If the URL or token is missing, routing stays on the existing brain.
+7. If the URL or token is missing, or the URL is not https, routing stays on
+   the existing brain.
 
-The webhook token is never logged; error strings replace it with `[hidden]`.
+The webhook token, reply topic, and webhook URL path are never logged; errors
+keep only the URL scheme and host. Webhook replies stored in history are marked
+as untrusted external content and must not trigger local tools or Pilot.
 
 ## Ollama `/v1` context
 
 `ULTRON_PROVIDER=custom` talks to Ollama's OpenAI-compatible `/v1/chat/completions`.
 Official Ollama docs say that path has no standard `num_ctx` field. Set
 `OLLAMA_CONTEXT_LENGTH=16384` on the Ollama service so the tool list plus history
-fit. This tree also attaches `options.num_ctx` on requests to port 11434.
+fit. This tree also attaches `options.num_ctx` (clamped to 2048–32768) only
+when the chat URL host is `127.0.0.1` or `localhost` and the port is 11434.
 
 ## Example `cloud-keys.env` (placeholders)
 
